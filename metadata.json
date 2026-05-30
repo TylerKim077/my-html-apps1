@@ -1,0 +1,8 @@
+{
+  "name": "Anduril News Tracker",
+  "description": "실시간 구글 검색을 기반으로 안두릴 인더스트리(Anduril Industries) 관련 최신 방산 뉴스를 매일 수집, 분석 및 전송하고, 투자 인사이트와 비즈니스 성과를 트래킹하는 모바일 친화형 통합 뉴스 솔루션입니다.",
+  "requestFramePermissions": [
+    "geolocation"
+  ],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
