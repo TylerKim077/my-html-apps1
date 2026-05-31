@@ -8,8 +8,10 @@ import dotenv from "dotenv";
 
 dotenv.config();
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+const localFilename = typeof import.meta !== "undefined" && import.meta.url
+  ? fileURLToPath(import.meta.url)
+  : "";
+const localDirname = localFilename ? path.dirname(localFilename) : "";
 
 const PORT = 3000;
 const DATA_FILE = path.join(process.cwd(), "data", "reports.json");
@@ -44,7 +46,33 @@ function getGeminiClient(): GoogleGenAI | null {
   });
 }
 
-// Regex based parser for tracking report text
+// Safe DB helpers
+function readReports(): any[] {
+  try {
+    if (fs.existsSync(DATA_FILE)) {
+      const fileContent = fs.readFileSync(DATA_FILE, "utf-8").trim();
+      if (!fileContent) return [];
+      return JSON.parse(fileContent);
+    }
+  } catch (error) {
+    console.error("Malformed report database file. Rebuilding empty array:", error);
+  }
+  return [];
+}
+
+function writeReports(reports: any[]) {
+  try {
+    const dir = path.dirname(DATA_FILE);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    fs.writeFileSync(DATA_FILE, JSON.stringify(reports, null, 2), "utf-8");
+  } catch (error) {
+    console.error("Failed to write report database file:", error);
+  }
+}
+
+// Bulletproof linear parser for tracking report text with no catastrophic backtracking
 function parseTrackingText(rawText: string): any[] {
   const articles: any[] = [];
   // Split sections on ◆ followed by numbers
@@ -74,53 +102,62 @@ function parseTrackingText(rawText: string): any[] {
       title = title.substring(1, title.length - 1).trim();
     }
     
-    // Match fields using regex line parses
-    const sourceMatch = remainingText.match(/-\s*출처:\s*([^\n]+)/);
-    const urlMatch = remainingText.match(/-\s*URL:\s*([^\n]+)/);
-    const dateMatch = remainingText.match(/-\s*날짜:\s*([^\n]+)/);
+    // Parse remaining fields step-by-step to be immune to regex catastrophic backtracking
+    let source = "알 수 없음";
+    let url = "";
+    let dateValue = "";
+    let bullets: string[] = [];
+    let impact = "";
+    let analysis = "";
     
-    const source = sourceMatch ? sourceMatch[1].trim() : "알 수 없음";
-    let url = urlMatch ? urlMatch[1].trim() : "";
+    const lines = remainingText.split("\n");
+    let currentField = ""; // "bullets", "impact", "analysis"
     
-    // Parse out markdown link if model outputs [text](url)
-    if (url.startsWith("[") && url.includes("](")) {
-      const urlParts = url.split("](");
-      if (urlParts[1]) {
-        url = urlParts[1].replace(")", "").trim();
-      }
-    }
-    url = url.replace(/[\[\]\(\)]/g, "").trim(); // strip braces
-    
-    const dateValue = dateMatch ? dateMatch[1].trim() : "";
-    
-    // Extract bullets under "- 핵심 요점:"
-    const bullets: string[] = [];
-    const keyTakeawayIndex = remainingText.indexOf("- 핵심 요점:");
-    if (keyTakeawayIndex !== -1) {
-      const lines = remainingText.substring(keyTakeawayIndex).split("\n");
-      for (let i = 1; i < lines.length; i++) {
-        const line = lines[i].trim();
-        // If we hit another core field, stop parsing bullets
-        if (line.startsWith("- 안두릴 영향:") || line.startsWith("- 추가 분석:") || (line.startsWith("- ") && !line.startsWith("-  ") && !line.replace(/^[-*•]\s*/, "").startsWith("요점") && line.replace(/^[-*•]\s*/, "").length > 0 && !line.startsWith("- 핵심 요점:"))) {
-          if (line.startsWith("- 안두릴 영향:") || line.startsWith("- 추가 분석:")) {
-            break;
+    for (const line of lines) {
+      const trimmedLine = line.trim();
+      if (!trimmedLine) continue;
+      
+      if (trimmedLine.startsWith("- 출처:")) {
+        source = trimmedLine.replace(/^- 출처:\s*/, "").trim();
+        currentField = "";
+      } else if (trimmedLine.startsWith("- URL:")) {
+        url = trimmedLine.replace(/^- URL:\s*/, "").trim();
+        // Parse out markdown link if model outputs [text](url)
+        if (url.startsWith("[") && url.includes("](")) {
+          const urlParts = url.split("](");
+          if (urlParts[1]) {
+            url = urlParts[1].replace(")", "").trim();
           }
         }
-        if (line.startsWith("-") || line.startsWith("*") || line.startsWith("•")) {
-          const bulletText = line.replace(/^[-*•]\s*/, "").trim();
-          if (bulletText) {
-            bullets.push(bulletText);
+        url = url.replace(/[\[\]\(\)]/g, "").trim(); // strip braces
+        currentField = "";
+      } else if (trimmedLine.startsWith("- 날짜:") || trimmedLine.startsWith("- Date:")) {
+        dateValue = trimmedLine.replace(/^- (날짜|Date):\s*/, "").trim();
+        currentField = "";
+      } else if (trimmedLine.startsWith("- 핵심 요점:")) {
+        currentField = "bullets";
+      } else if (trimmedLine.startsWith("- 안두릴 영향:")) {
+        impact = trimmedLine.replace(/^- 안두릴 영향:\s*/, "").trim();
+        currentField = "impact";
+      } else if (trimmedLine.startsWith("- 추가 분석:")) {
+        analysis = trimmedLine.replace(/^- 추가 분석:\s*/, "").trim();
+        currentField = "analysis";
+      } else {
+        // Appending to multi-line fields
+        if (currentField === "bullets") {
+          if (trimmedLine.startsWith("-") || trimmedLine.startsWith("*") || trimmedLine.startsWith("•")) {
+            const bulletText = trimmedLine.replace(/^[-*•]\s*/, "").trim();
+            if (bulletText) {
+              bullets.push(bulletText);
+            }
           }
+        } else if (currentField === "impact") {
+          impact += (impact ? "\n" : "") + trimmedLine;
+        } else if (currentField === "analysis") {
+          analysis += (analysis ? "\n" : "") + trimmedLine;
         }
       }
     }
-    
-    // Parse multi-line Anduril impact and analysis
-    const impactMatch = remainingText.match(/-\s*안두릴 영향:\s*([^\n]+(?:\n\s*(?!-\s*추가 분석:)[^\n]+)*)/);
-    const analysisMatch = remainingText.match(/-\s*추가 분석:\s*([^\n]+(?:\n\s*[^\n]+)*)/);
-    
-    const impact = impactMatch ? impactMatch[1].trim() : "";
-    const analysis = analysisMatch ? analysisMatch[1].trim() : "";
     
     articles.push({
       index: indexCounter++,
@@ -145,13 +182,8 @@ async function startServer() {
   // Endpoint: GET /api/reports - Fetch all historical tracking logs
   app.get("/api/reports", (req, res) => {
     try {
-      if (fs.existsSync(DATA_FILE)) {
-        const fileContent = fs.readFileSync(DATA_FILE, "utf-8");
-        const reports = JSON.parse(fileContent);
-        res.json(reports);
-      } else {
-        res.json([]);
-      }
+      const reports = readReports();
+      res.json(reports);
     } catch (error) {
       console.error("Failed to read report history:", error);
       res.status(500).json({ error: "Failed to read report history" });
@@ -161,7 +193,7 @@ async function startServer() {
   // Endpoint: POST /api/reports/save - Save or write report updates
   app.post("/api/reports/save", (req, res) => {
     try {
-      const reports = JSON.parse(fs.readFileSync(DATA_FILE, "utf-8"));
+      const reports = readReports();
       const newReport = {
         ...req.body,
         id: req.body.id || `report_${Date.now()}`,
@@ -169,7 +201,7 @@ async function startServer() {
       };
       
       reports.unshift(newReport);
-      fs.writeFileSync(DATA_FILE, JSON.stringify(reports, null, 2), "utf-8");
+      writeReports(reports);
       res.json({ success: true, report: newReport });
     } catch (error) {
       console.error("Failed to save report:", error);
@@ -181,9 +213,9 @@ async function startServer() {
   app.delete("/api/reports/:id", (req, res) => {
     try {
       const { id } = req.params;
-      const reports = JSON.parse(fs.readFileSync(DATA_FILE, "utf-8"));
+      const reports = readReports();
       const filtered = reports.filter((r: any) => r.id !== id);
-      fs.writeFileSync(DATA_FILE, JSON.stringify(filtered, null, 2), "utf-8");
+      writeReports(filtered);
       res.json({ success: true });
     } catch (error) {
       console.error("Failed to delete report:", error);
@@ -248,9 +280,9 @@ async function startServer() {
         simulatedReport.articles = parseTrackingText(simulatedReport.rawText);
         
         // Insert into history
-        const reports = JSON.parse(fs.readFileSync(DATA_FILE, "utf-8"));
+        const reports = readReports();
         reports.unshift(simulatedReport);
-        fs.writeFileSync(DATA_FILE, JSON.stringify(reports, null, 2), "utf-8");
+        writeReports(reports);
         
         return res.json({
           status: "success",
@@ -406,9 +438,9 @@ async function startServer() {
       };
 
       // Persistence
-      const reports = JSON.parse(fs.readFileSync(DATA_FILE, "utf-8"));
+      const reports = readReports();
       reports.unshift(finalReport);
-      fs.writeFileSync(DATA_FILE, JSON.stringify(reports, null, 2), "utf-8");
+      writeReports(reports);
 
       res.json({
         status: "success",

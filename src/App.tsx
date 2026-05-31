@@ -150,7 +150,14 @@ export default function App() {
       clearInterval(stepInterval);
 
       if (!res.ok) {
-        throw new Error("안두릴 뉴스 서칭 중 실시간 타임아웃 또는 연동 에러가 발생했습니다.");
+        let serverError = "";
+        try {
+          const errData = await res.json();
+          serverError = errData.error || errData.message;
+        } catch (e) {
+          // fallback if not json
+        }
+        throw new Error(serverError || "안두릴 뉴스 서칭 중 실시간 타임아웃 또는 연동 에러가 발생했습니다.");
       }
 
       const result = await res.json();
